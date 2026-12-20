@@ -17,7 +17,7 @@
 
 ## 安装
 
-1. 从[最新版本](https://github.com/pujie5200/WxOpt/releases/latest)下载 `微信优化-v1.1.0.dylib`。
+1. 从[最新版本](https://github.com/pujie5200/WxOpt/releases/latest)下载 `WxOpt-v1.1.0.dylib`。
 2. 用 TrollFools 将该文件注入微信。
 3. 完全退出并重新打开微信。
 4. 进入「我 → 设置 → 功能 → 微信优化」按需开关。已安装插件收纳时，入口会直接出现在插件列表中。
