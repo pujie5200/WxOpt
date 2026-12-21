@@ -1,4 +1,4 @@
-// 微信优化 v1.1.1  ——  一个插件，四个开关
+// 微信优化 v1.1.2  ——  一个插件，四个开关
 //   独立卡包 : 在「我」页「服务」下面显示原生卡包入口（走微信自己的卡包路由）
 //   小薇     : 屏蔽小薇（拦入口 + 拦 push + 自动关闭 + 藏入口视图）
 //   作品     : 屏蔽「我」页「作品」行（_dr_viewId = wx_profile_finder_entrance）
@@ -7,6 +7,7 @@
 // 开关存入 NSUserDefaults(suite: com.pujie.wxopt)；小薇立即生效，作品/小店/独立卡包需重进「我」页（重建表格）生效。
 // v1.1.1：从加号面板的数据源移除「问小微」；彻底移除只作用于微信自身类的方法钩子，
 // 不再误钩公共父类；收紧刷新时机，降低启动/切页卡住的概率。
+// v1.1.2：屏蔽微信主界面左上角的小薇眼睛图标（MainFrameLeftBarView）。
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -15,7 +16,7 @@
 #pragma mark - 配置
 
 static NSString *const kSuite = @"com.pujie.wxopt";
-static NSString *const kPluginVersion = @"1.1.1";
+static NSString *const kPluginVersion = @"1.1.2";
 static NSString *const kCard = @"opt_card";      // 显示独立卡包入口
 static NSString *const kXiaoWei = @"opt_xiaowei"; // 屏蔽小薇
 static NSString *const kWorks = @"opt_works";     // 屏蔽作品
@@ -340,6 +341,37 @@ static BOOL HookAskFloatAllowed(id self, SEL _cmd) {
     return gOrigAskFloatAllowed ? gOrigAskFloatAllowed(self, _cmd) : NO;
 }
 
+// 微信主界面左上角的「小薇眼睛」入口（MainFrameLeftBarView）。
+// 它是标题栏固定按钮，没有列表数据源；直接不生成图标并禁用交互。
+static void ClearXiaoWeiLeftBar(id bar) {
+    if (!bar || !OptOn(kXiaoWei) || ![bar isKindOfClass:[UIView class]]) return;
+    UIView *v = (UIView *)bar;
+    id icon = IvarOf(bar, "_iconView");
+    if ([icon isKindOfClass:[UIImageView class]]) ((UIImageView *)icon).image = nil;
+    id red = IvarOf(bar, "_cbtAsstHomeReddotView");
+    if ([red isKindOfClass:[UIView class]]) ((UIView *)red).hidden = YES;
+    id edu = IvarOf(bar, "_educationLabel");
+    if ([edu isKindOfClass:[UIView class]]) ((UIView *)edu).hidden = YES;
+    id anim = IvarOf(bar, "_newbieAnimationView");
+    if ([anim isKindOfClass:[UIView class]]) ((UIView *)anim).hidden = YES;
+    v.userInteractionEnabled = NO;
+    v.accessibilityElementsHidden = YES;
+}
+
+static void (*gOrigRefreshLeftBar)(id, SEL) = NULL;
+static void HookRefreshLeftBar(id self, SEL _cmd) {
+    if (OptOn(kXiaoWei)) {
+        ClearXiaoWeiLeftBar(self);
+        return;
+    }
+    if (gOrigRefreshLeftBar) gOrigRefreshLeftBar(self, _cmd);
+    UIView *v = (UIView *)self;
+    id icon = IvarOf(self, "_iconView");
+    if ([icon isKindOfClass:[UIImageView class]]) ((UIImageView *)icon).hidden = NO;
+    v.userInteractionEnabled = YES;
+    v.accessibilityElementsHidden = NO;
+}
+
 static void (*gOrigPush)(id, SEL, UIViewController *, BOOL) = NULL;
 static void HookPush(id self, SEL cmd, UIViewController *vc, BOOL animated) {
     @try {
@@ -369,7 +401,9 @@ static void HookXWWillAppear(id self, SEL cmd, BOOL animated) {
 static void HideXWViews(UIView *v, int depth) {
     if (!v || depth > 48 || !OptOn(kXiaoWei)) return;
     @try {
-        if (IsXiaoWeiName(NSStringFromClass([v class])) && !v.hidden) v.hidden = YES;
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn isEqualToString:@"MainFrameLeftBarView"]) ClearXiaoWeiLeftBar(v);
+        else if (IsXiaoWeiName(cn) && !v.hidden) v.hidden = YES;
     } @catch (NSException *e) { (void)e; }
     for (UIView *s in v.subviews) HideXWViews(s, depth + 1);
 }
@@ -562,11 +596,21 @@ __attribute__((constructor)) static void WXOptInit(void) {
             if (old) gOrigAskFloatAllowed = (BOOL (*)(id, SEL))old;
         }
 
+        // 5.5) 微信主界面左上角的小薇眼睛图标：不要生成图片，不只等它显示后再藏。
+        Class leftBar = objc_getClass("MainFrameLeftBarView");
+        if (leftBar) {
+            old = HookOwnMethod(leftBar, NSSelectorFromString(@"refreshIconImage"), (IMP)HookRefreshLeftBar);
+            if (old) gOrigRefreshLeftBar = (void (*)(id, SEL))old;
+        }
+
         // 6) 仅作兜底：把仍冒出来的小薇相关视图藏掉（类名含 XiaoWei / ChatBot）。
+        // 先立即清一次已经建好的入口，之后才交给定时兜底。
+        SweepXW();
         [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) { SweepXW(); }];
-        OLog(@"安装完成: more=%d addCell=%d insert=%d push=%d 加号禁用=%d 点击兜底=%d 浮窗禁用=%d",
+        OLog(@"安装完成: more=%d addCell=%d insert=%d push=%d 加号禁用=%d 点击兜底=%d 浮窗禁用=%d 左栏=%d",
              more != NULL, gOrigAddCell != NULL, gOrigInsertCell != NULL, gOrigPush != NULL,
-             gOrigEntryXiaoWei != NULL, gOrigOnXiaoWeiClick != NULL, gOrigAskFloatAllowed != NULL);
+             gOrigEntryXiaoWei != NULL, gOrigOnXiaoWeiClick != NULL, gOrigAskFloatAllowed != NULL,
+             gOrigRefreshLeftBar != NULL);
         RegisterToPluginSorter();
     });
 }
