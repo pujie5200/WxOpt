@@ -1,10 +1,12 @@
-// 微信优化 v1.0.0  ——  一个插件，四个开关
+// 微信优化 v1.1.1  ——  一个插件，四个开关
 //   独立卡包 : 在「我」页「服务」下面显示原生卡包入口（走微信自己的卡包路由）
-//   小薇     : 屏蔽小薇（拦 push + 自动关闭 + 藏入口视图）
+//   小薇     : 屏蔽小薇（拦入口 + 拦 push + 自动关闭 + 藏入口视图）
 //   作品     : 屏蔽「我」页「作品」行（_dr_viewId = wx_profile_finder_entrance）
 //   小店     : 屏蔽「我」页「小店与卡包」行（_dr_viewId = wx_profile_ecs_shop_entrance）
 // 设置入口：在「我」页「设置」分组里加一行「微信优化」，点开是 4 个 UISwitch。
 // 开关存入 NSUserDefaults(suite: com.pujie.wxopt)；小薇立即生效，作品/小店/独立卡包需重进「我」页（重建表格）生效。
+// v1.1.1：从加号面板的数据源移除「问小微」；彻底移除只作用于微信自身类的方法钩子，
+// 不再误钩公共父类；收紧刷新时机，降低启动/切页卡住的概率。
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -13,6 +15,7 @@
 #pragma mark - 配置
 
 static NSString *const kSuite = @"com.pujie.wxopt";
+static NSString *const kPluginVersion = @"1.1.1";
 static NSString *const kCard = @"opt_card";      // 显示独立卡包入口
 static NSString *const kXiaoWei = @"opt_xiaowei"; // 屏蔽小薇
 static NSString *const kWorks = @"opt_works";     // 屏蔽作品
@@ -38,16 +41,40 @@ static void OptSet(NSString *key, BOOL on) {
 #pragma mark - 日志
 
 static void OLog(NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss";
-    NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
-    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/微信优化.log"];
-    NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
-    if (!fh) [d writeToFile:p atomically:YES];
-    else { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
+    @autoreleasepool {
+        va_list ap; va_start(ap, fmt);
+        NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"HH:mm:ss";
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+        NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/微信优化.log"];
+        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+        if (!fh) [d writeToFile:p atomically:YES];
+        else { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
+    }
+}
+
+#pragma mark - 只钩目标类自身，不误改公共父类
+
+// 类自身实现：直接替换；仅继承：在目标类上补一个覆盖方法，原实现仍指向父类。
+static IMP HookOwnMethod(Class cls, SEL sel, IMP replacement) {
+    if (!cls || !sel || !replacement) return NULL;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(list[i]) == sel) {
+            IMP old = method_setImplementation(list[i], replacement);
+            free(list);
+            return old;
+        }
+    }
+    free(list);
+    Method inherited = class_getInstanceMethod(cls, sel);
+    if (!inherited) return NULL;
+    const char *types = method_getTypeEncoding(inherited);
+    IMP old = method_getImplementation(inherited);
+    return class_addMethod(cls, sel, replacement, types) ? old : NULL;
 }
 
 #pragma mark - 「我」页表格：插行（独立卡包 / 微信优化入口）
@@ -145,6 +172,8 @@ static void ModifyMoreVC(id vc) {
     NSArray *secs = ((id (*)(id, SEL))objc_msgSend)(mgr, allSecSel);
     if (!secs.count) return;
 
+    BOOL inserted = NO;
+
     // 1) 独立卡包：第一个非空分组第一行之后
     if (OptOn(kCard) && !MoreHasMark(mgr, kMarkCard)) {
         SEL action = NSSelectorFromString(@"wxopt_openCard:");
@@ -156,15 +185,19 @@ static void ModifyMoreVC(id vc) {
                 if (cells.count > 0) {
                     NSInteger idx = (cells.count > 1) ? 1 : (NSInteger)cells.count;
                     InsertCellIntoSection(sec, cell, idx);
+                    inserted = YES;
                     break;
                 }
             }
         }
     }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        SEL reload = NSSelectorFromString(@"reloadTableView");
-        if ([mgr respondsToSelector:reload]) ((void (*)(id, SEL))objc_msgSend)(mgr, reload);
-    });
+    // 只有真的插入了新行才刷新，避免每次 appear 都白白触发一次表格重载。
+    if (inserted) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SEL reload = NSSelectorFromString(@"reloadTableView");
+            if ([mgr respondsToSelector:reload]) ((void (*)(id, SEL))objc_msgSend)(mgr, reload);
+        });
+    }
 }
 
 #pragma mark - 点击：卡包路由 / 设置页
@@ -284,7 +317,27 @@ static void HookInsertCell(id self, SEL _cmd, id cell, NSInteger idx) {
 static BOOL IsXiaoWeiName(NSString *s) {
     if (!s.length) return NO;
     NSString *low = s.lowercaseString;
-    return ([low containsString:@"xiaowei"] || [low containsString:@"chatbotflutter"]);
+    return ([low containsString:@"xiaowei"] || [low containsString:@"chatbot"]);
+}
+
+#pragma mark - 屏蔽：加号面板的小薇入口
+
+static BOOL (*gOrigEntryXiaoWei)(id, SEL) = NULL;
+static BOOL HookEntryXiaoWei(id self, SEL _cmd) {
+    if (OptOn(kXiaoWei)) return NO;   // 构建加号面板条目时直接跳过「问小微」
+    return gOrigEntryXiaoWei ? gOrigEntryXiaoWei(self, _cmd) : NO;
+}
+
+static void (*gOrigOnXiaoWeiClick)(id, SEL, id) = NULL;
+static void HookOnXiaoWeiClick(id self, SEL _cmd, id sender) {
+    if (OptOn(kXiaoWei)) { OLog(@"拦截加号面板小薇点击"); return; }
+    if (gOrigOnXiaoWeiClick) gOrigOnXiaoWeiClick(self, _cmd, sender);
+}
+
+static BOOL (*gOrigAskFloatAllowed)(id, SEL) = NULL;
+static BOOL HookAskFloatAllowed(id self, SEL _cmd) {
+    if (OptOn(kXiaoWei)) return NO;   // 聊天页的小薇浮动入口不再显示
+    return gOrigAskFloatAllowed ? gOrigAskFloatAllowed(self, _cmd) : NO;
 }
 
 static void (*gOrigPush)(id, SEL, UIViewController *, BOOL) = NULL;
@@ -314,7 +367,7 @@ static void HookXWWillAppear(id self, SEL cmd, BOOL animated) {
 }
 
 static void HideXWViews(UIView *v, int depth) {
-    if (!v || depth > 14 || !OptOn(kXiaoWei)) return;
+    if (!v || depth > 48 || !OptOn(kXiaoWei)) return;
     @try {
         if (IsXiaoWeiName(NSStringFromClass([v class])) && !v.hidden) v.hidden = YES;
     } @catch (NSException *e) { (void)e; }
@@ -428,7 +481,7 @@ static void RegisterToPluginSorter(void) {
         SEL reg = NSSelectorFromString(@"registerControllerWithTitle:version:controller:");
         if (!mgr || ![mgr respondsToSelector:reg]) { OLog(@"插件收纳没有 registerController 方法"); return; }
         // 反汇编确认：pushPluginController 里是 NSClassFromString(controller) → [cls alloc] → init → 要传类名字符串
-        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, reg, @"微信优化", @"1.0.0", @"WXOptVC");
+        ((void (*)(id, SEL, id, id, id))objc_msgSend)(mgr, reg, @"微信优化", kPluginVersion, @"WXOptVC");
         OLog(@"已注册到插件收纳");
     } @catch (NSException *e) { OLog(@"注册插件收纳异常: %@", e.reason); }
 }
@@ -436,48 +489,84 @@ static void RegisterToPluginSorter(void) {
 #pragma mark - 安装
 
 __attribute__((constructor)) static void WXOptInit(void) {
-    OLog(@"=== 微信优化 v1.1.0 加载 ===");
+    OLog(@"=== 微信优化 v%@ 加载 ===", kPluginVersion);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        IMP old = NULL;
+
         // 1) 「我」页
         Class more = objc_getClass("MoreViewController");
         if (more) {
             class_addMethod(more, NSSelectorFromString(@"wxopt_openCard:"), (IMP)OpenCard, "v@:@");
             class_addMethod(more, NSSelectorFromString(@"wxopt_openSettings:"), (IMP)OpenSettings, "v@:@");
-            Method m1 = class_getInstanceMethod(more, NSSelectorFromString(@"addWCMallSection"));
-            if (m1) gOrigAddWCMall = (void (*)(id, SEL))method_setImplementation(m1, (IMP)HookAddWCMall);
-            Method m2 = class_getInstanceMethod(more, @selector(viewWillAppear:));
-            if (m2) gOrigMoreWillAppear = (void (*)(id, SEL, BOOL))method_setImplementation(m2, (IMP)HookMoreWillAppear);
+            old = HookOwnMethod(more, NSSelectorFromString(@"addWCMallSection"), (IMP)HookAddWCMall);
+            if (old) gOrigAddWCMall = (void (*)(id, SEL))old;
+            old = HookOwnMethod(more, @selector(viewWillAppear:), (IMP)HookMoreWillAppear);
+            if (old) gOrigMoreWillAppear = (void (*)(id, SEL, BOOL))old;
         }
+
         // 2) 行过滤
         Class sec = objc_getClass("WCTableViewSectionManager");
         if (sec) {
-            Method a = class_getInstanceMethod(sec, NSSelectorFromString(@"addCell:"));
-            if (a) gOrigAddCell = (void (*)(id, SEL, id))method_setImplementation(a, (IMP)HookAddCell);
-            Method b = class_getInstanceMethod(sec, NSSelectorFromString(@"insertCell:atIndex:"));
-            if (b) gOrigInsertCell = (void (*)(id, SEL, id, NSInteger))method_setImplementation(b, (IMP)HookInsertCell);
+            old = HookOwnMethod(sec, NSSelectorFromString(@"addCell:"), (IMP)HookAddCell);
+            if (old) gOrigAddCell = (void (*)(id, SEL, id))old;
+            old = HookOwnMethod(sec, NSSelectorFromString(@"insertCell:atIndex:"), (IMP)HookInsertCell);
+            if (old) gOrigInsertCell = (void (*)(id, SEL, id, NSInteger))old;
         }
+
         // 2.5) 设置页
+        // NewSettingViewController 自己没有实现 viewWillAppear:/viewDidAppear:。
+        // v1.1.0 直接 method_setImplementation(class_getInstanceMethod(...)) 会改到公共父类，
+        // 让整个 App 的视图控制器都跑进来；v1.1.1 改为只在目标类上补覆盖方法。
         Class svc = objc_getClass("NewSettingViewController");
         if (svc) {
             class_addMethod(svc, NSSelectorFromString(@"wxopt_openSettings:"), (IMP)OpenSettings, "v@:@");
-            Method s1 = class_getInstanceMethod(svc, @selector(viewWillAppear:));
-            if (s1) gOrigSetWillAppear = (void (*)(id, SEL, BOOL))method_setImplementation(s1, (IMP)HookSetWillAppear);
-            Method s2 = class_getInstanceMethod(svc, @selector(viewDidAppear:));
-            if (s2) gOrigSetDidAppear = (void (*)(id, SEL, BOOL))method_setImplementation(s2, (IMP)HookSetDidAppear);
-            OLog(@"设置页 hook 完成: %@", NSStringFromClass(svc));
+            old = HookOwnMethod(svc, @selector(viewWillAppear:), (IMP)HookSetWillAppear);
+            if (old) gOrigSetWillAppear = (void (*)(id, SEL, BOOL))old;
+            old = HookOwnMethod(svc, @selector(viewDidAppear:), (IMP)HookSetDidAppear);
+            if (old) gOrigSetDidAppear = (void (*)(id, SEL, BOOL))old;
+            OLog(@"设置页 hook 完成: %@ (will=%d did=%d)", NSStringFromClass(svc), gOrigSetWillAppear != NULL, gOrigSetDidAppear != NULL);
         } else {
             OLog(@"没找到 NewSettingViewController");
         }
+
         // 3) 小薇
-        Method p = class_getInstanceMethod([UINavigationController class], @selector(pushViewController:animated:));
-        if (p) gOrigPush = (void (*)(id, SEL, UIViewController *, BOOL))method_setImplementation(p, (IMP)HookPush);
+        old = HookOwnMethod([UINavigationController class], @selector(pushViewController:animated:), (IMP)HookPush);
+        if (old) gOrigPush = (void (*)(id, SEL, UIViewController *, BOOL))old;
         Class page = objc_getClass("ChatBotFlutterVoIPViewController");
         if (page) {
-            Method wa = class_getInstanceMethod(page, @selector(viewWillAppear:));
-            if (wa) gOrigXWWillAppear = (void (*)(id, SEL, BOOL))method_setImplementation(wa, (IMP)HookXWWillAppear);
+            old = HookOwnMethod(page, @selector(viewWillAppear:), (IMP)HookXWWillAppear);
+            if (old) gOrigXWWillAppear = (void (*)(id, SEL, BOOL))old;
         }
+
+        // 4) 加号面板：让数据源不再构建「问小微」；点击处理再兜一层。
+        Class entry = objc_getClass("MsgSendOpEntry");
+        SEL xwGetter = NSSelectorFromString(@"xiaowei");
+        if (entry) {
+            Method getter = class_getInstanceMethod(entry, xwGetter);
+            const char *types = getter ? method_getTypeEncoding(getter) : NULL;
+            if (types && types[0] == 'B') {
+                old = HookOwnMethod(entry, xwGetter, (IMP)HookEntryXiaoWei);
+                if (old) gOrigEntryXiaoWei = (BOOL (*)(id, SEL))old;
+            }
+        }
+        Class input = objc_getClass("MMInputToolView");
+        if (input) {
+            old = HookOwnMethod(input, NSSelectorFromString(@"onXiaoWeiButtonClicked:"), (IMP)HookOnXiaoWeiClick);
+            if (old) gOrigOnXiaoWeiClick = (void (*)(id, SEL, id))old;
+        }
+
+        // 5) 聊天页小薇浮动入口：场景判断直接返回不允许，原逻辑会顺手隐藏已有按钮。
+        Class base = objc_getClass("BaseMsgContentViewController");
+        if (base) {
+            old = HookOwnMethod(base, NSSelectorFromString(@"isAskXiaoweiFloatButtonSceneAllowed"), (IMP)HookAskFloatAllowed);
+            if (old) gOrigAskFloatAllowed = (BOOL (*)(id, SEL))old;
+        }
+
+        // 6) 仅作兜底：把仍冒出来的小薇相关视图藏掉（类名含 XiaoWei / ChatBot）。
         [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) { SweepXW(); }];
-        OLog(@"安装完成: more=%d addCell=%d insert=%d push=%d", more != NULL, gOrigAddCell != NULL, gOrigInsertCell != NULL, gOrigPush != NULL);
+        OLog(@"安装完成: more=%d addCell=%d insert=%d push=%d 加号禁用=%d 点击兜底=%d 浮窗禁用=%d",
+             more != NULL, gOrigAddCell != NULL, gOrigInsertCell != NULL, gOrigPush != NULL,
+             gOrigEntryXiaoWei != NULL, gOrigOnXiaoWeiClick != NULL, gOrigAskFloatAllowed != NULL);
         RegisterToPluginSorter();
     });
 }
